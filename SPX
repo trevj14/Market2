@@ -1,0 +1,228 @@
+User: import os
+import yfinance as yf
+import pandas as pd
+import streamlit as st
+import plotly.graph_objects as go
+from datetime import datetime, timedelta
+import pytz
+
+# --- 1. TERMINAL THEME SETUP ---
+st.set_page_config(page_title="ALPHA TERMINAL v5.7", layout="wide")
+
+st.markdown("""
+<style>
+    html, body, [class*="st-"] { font-family: 'Courier New', Courier, monospace !important; }
+    .main { background-color: #05070a; color: #c9d1d9; }
+    .metric-container {
+        border: 1px solid #30363d;
+        padding: 20px;
+        background-color: #0d1117;
+        margin-bottom: 20px;
+    }
+    .news-card {
+        background-color: #1a1010;
+        border: 1px solid #f85149;
+        padding: 12px;
+        margin-bottom: 10px;
+        border-radius: 4px;
+    }
+    .red-folder { color: #f85149; font-weight: bold; animation: blinker 2s linear infinite; }
+    @keyframes blinker { 50% { opacity: 0; } }
+    .action-card {
+        padding: 20px; text-align: center; border-radius: 4px; font-weight: bold; font-size: 26px; border: 2px solid #30363d;
+    }
+    .status-no-trade { background-color: #3e1b1b; color: #f85149; border-color: #f85149; }
+    .status-sell-premium { background-color: #1b2e3e; color: #58a6ff; border-color: #58a6ff; }
+    .status-wait { background-color: #21262d; color: #8b949e; border-color: #30363d; }
+    .logic-box { background-color: #161b22; border-left: 3px solid #58a6ff; padding: 15px; margin: 10px 0; font-size: 0.85em; line-height: 1.5; }
+    .progress-bg { background-color: #30363d; width: 100%; height: 14px; border-radius: 2px; }
+    .signal-buy { color: #39d353; font-weight: bold; }
+    .signal-sell { color: #f85149; font-weight: bold; }
+</style>
+""", unsafe_allow_html=True)
+
+# --- 2. MARKET STATUS ---
+def get_market_status():
+    tz = pytz.timezone('US/Eastern')
+    now = datetime.now(tz)
+    if now.weekday() >= 5: return "CLOSED (WEEKEND)", "status-no-trade"
+    open_t = now.replace(hour=9, minute=30, second=0, microsecond=0)
+    close_t = now.replace(hour=16, minute=0, second=0, microsecond=0)
+    if open_t <= now <= close_t:
+        return "OPEN (REAL-TIME)", "status-sell-premium"
+    elif now < open_t:
+        return "CLOSED (PRE-MARKET)", "status-wait"
+    else:
+        return "CLOSED (POST-MARKET)", "status-wait"
+
+# --- 3. FIX: YIELD CURVE ENGINE ---
+@st.cache_data(ttl=3600)
+def fetch_yield_curve_data():
+    # US Treasury Tickers from Yahoo Finance
+    tickers = {
+        "1M": "^IRX",    # 13 Week Bill (Approximated short end)
+        "5Y": "^FVX",    # 5 Year Note
+        "10Y": "^TNX",   # 10 Year Note
+        "30Y": "^TYX"    # 30 Year Bond
+    }
+    
+    yields = {}
+    for label, ticker in tickers.items():
+        try:
+            data = yf.Ticker(ticker).history(period="1d")
+            if not data.empty:
+                # Yahoo Finance treasury data yields are multiplied by 10 (e.g. 4.25% is shown as 42.5)
+                yields[label] = round(data['Close'].iloc[-1] / 10, 2)
+            else:
+                yields[label] = None
+        except Exception:
+            yields[label] = None
+            
+    # Fallback to hardcoded mock data if API limits or empty responses occur
+    if all(v is None for v in yields.values()):
+        yields = {"1M": 5.25, "5Y": 4.15, "10Y": 4.22, "30Y": 4.35}
+        
+    return yields
+
+def render_yield_curve():
+    st.subheader("📊 US TREASURY YIELD CURVE ENGINE")
+    curve_data = fetch_yield_curve_data()
+    
+    # Process inversion metrics
+    ten_year = curve_data.get("10Y", 0)
+    five_year = curve_data.get("5Y", 0)
+    spread = round(ten_year - five_year, 2)
+    inversion_status = "⚠️ INVERTED" if spread < 0 else "✅ NORMAL"
+    status_color = "#f85149" if spread < 0 else "#39d353"
+    
+    col1, col2 = st.columns([1, 2])
+    
+    with col1:
+        st.markdown(f"""
+        <div class="metric-container">
+            <div>1M Bill:  <b>{curve_data.get('1M')}%</b></div>
+            <div>5Y Note:  <b>{curve_data.get('5Y')}%</b></div>
+            <div>10Y Note: <b>{curve_data.get('10Y')}%</b></div>
+            <div>30Y Bond: <b>{curve_data.get('30Y')}%</b></div>
+            <hr style="border-color:#30363d;">
+            <div>10Y-5Y Spread: <b style="color:{status_color};">{spread}% ({inversion_status})</b></div>
+        </div>
+        """, unsafe_allow_html=True)
+        
+    with col2:
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(
+            x=list(curve_data.keys()),
+            y=list(curve_data.values()),
+            mode='lines+markers',
+            line=dict(color='#58a6ff', width=3),
+            marker=dict(size=10, color='#f85149')
+        ))
+        fig.update_layout(
+            margin=dict(l=20, r=20, t=20, b=20),
+            paper_bgcolor='#05070a',
+            plot_bgcolor='#0d1117',
+            xaxis=dict(gridcolor='#30363d', title="Maturity", color="#c9d1d9"),
+            yaxis=dict(gridcolor='#30363d', title="Yield (%)", color="#c9d1d9"),
+            height=220
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+# --- 4. FIX: MARKET BREADTH BY SECTORS ENGINE ---
+@st.cache_data(ttl=1800)
+def fetch_sector_breadth():
+    # Representative Sector ETFs
+    sectors = {
+        "Technology (XLK)": ["AAPL", "MSFT", "NVDA", "AVGO", "ORCL"],
+        "Financials (XLF)": ["JPM", "BAC", "MS", "GS", "WFC"],
+        "Healthcare (XLV)": ["LLY", "UNH", "JNJ", "ABV", "MRK"],
+        "Consumer Disc (XLY)": ["AMZN", "TSLA", "HD", "MCD", "LOW"],
+        "Energy (XLE)": ["XOM", "CVX", "COP", "SLB", "EOG"]
+    }
+    
+    breadth_results = {}
+    
+    for sector_name, tickers in sectors.items():
+        above_sma = 0
+        valid_tickers = 0
+        
+        for ticker in tickers:
+            try:
+                # Fetch 60 days to calculate a clean 50-day Simple Moving Average (SMA)
+                hist = yf.Ticker(ticker).history(period="60d")
+                if len(hist) >= 50:
+                    current_price = hist['Close'].iloc[-1]
+                    sma_50 = hist['Close'].rolling(window=50).mean().iloc[-1]
+                    if current_price > sma_50:
+                        above_sma += 1
+                    valid_tickers += 1
+            except Exception:
+                continue
+                
+        # Calculate percentage of tickers in sector trading above their 50 SMA
+        percentage = int((above_sma / valid_tickers) * 100) if valid_tickers > 0 else 50
+        breadth_results[sector_name] = percentage
+        
+    return breadth_results
+
+def render_sector_breadth():
+    st.subheader("⚡ SECTOR MARKET BREADTH (% > 50-DAY SMA)")
+    breadth_data = fetch_sector_breadth()
+    
+    for sector, pct in breadth_data.items():
+        # Determine performance signature status colors
+        if pct >= 70:
+            color_class = "signal-buy"
+            status_lbl = "BULLISH BREADTH"
+        elif pct <= 40:
+            color_class = "signal-sell"
+            status_lbl = "BEARISH DIVERGENCE"
+        else:
+            color_class = ""
+            status_lbl = "NEUTRAL"
+            
+        st.markdown(f"""
+        <div style="margin-bottom: 12px;">
+            <div style="display: flex; justify-content: space-between; font-size: 0.9em;">
+                <span>{sector}</span>
+                <span class="{color_class}">{pct}% Above SMA50 ({status_lbl})</span>
+            </div>
+            <div class="progress-bg">
+                <div style="background-color: #58a6ff; width: {pct}%; height: 100%; border-radius: 2px;"></div>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+# --- 5. RENDER TERMINAL APP ---
+st.title("📟 ALPHA TERMINAL v5.7")
+status_text, status_class = get_market_status()
+st.markdown(f"**SYSTEM STATUS:** <span class='{status_class}' style='padding:3px 8px; border-radius:3px;'>{status_text}</span>", unsafe_allow_html=True)
+st.markdown("---")
+
+# Render layout splits
+col_left, col_right = st.columns(2)
+
+with col_left:
+    render_yield_curve()
+
+with col_right:
+    render_sector_breadth()
+
+
+GitHub Copilot: Checking the workspace and existing files before applying changes.
+
+Read [](file:///workspaces/Market2)
+
+Read [](file:///workspaces/Market2/README.md)
+
+The workspace is empty except for README.md; I’m adding the Streamlit app source file now.
+
+Created [](file:///workspaces/Market2/app.py)
+
+✅ Created app.py with the Streamlit terminal dashboard code.
+
+To run it:
+- `pip install streamlit yfinance pandas plotly pytz`
+- `streamlit run app.py`
+
+Made changes.
